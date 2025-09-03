@@ -1,63 +1,19 @@
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
-import csv
-import os
-import json
-from typing import List, Dict
+from sklearn.cluster import SpectralClustering
+from collections import defaultdict
+import  heapq
+from typing import List
 from src.features import Features
 from models import Artwork
 
 
 class Logic:
-    def __init__(self, real_api=False):
-        self.features = Features(real_api=real_api)
-        self.log_file_path = os.path.join('logs', 'predictions_log.csv')
-        os.makedirs('logs', exist_ok=True)
-        self._initialize_log_file()
+    def __init__(self):
+        self.features = Features()
 
     async def add_artwork(self, artwork: Artwork):
         return await self.features.add_artwork(artwork)
-
-    def _initialize_log_file(self):
-        if not os.path.exists(self.log_file_path):
-            with open(self.log_file_path, 'w', newline='') as csvfile:
-                writer = csv.writer(csvfile)
-                writer.writerow(['prediction_session_id', 'weight', 'liked_ids', 'disliked_ids', 'top_predictions', "feedback_liked", "feedback_disliked"])
-
-    def log_prediction_and_feedback(self, session_id: str, weight: Dict[str, float], liked_ids: List[int], disliked_ids: List[int], top_predictions: List[dict], feedback_liked: List[int] = None, feedback_disliked: List[int] = None):
-        feedback_liked = feedback_liked or []
-        feedback_disliked = feedback_disliked or []
-
-        rows, found_and_updated = [], False
-
-        if os.path.exists(self.log_file_path):
-            with open(self.log_file_path, 'r', newline='') as csvfile:
-                reader = csv.reader(csvfile)
-                header = next(reader, [])
-                rows.append(header)
-
-                for row in reader:
-                    if row[0] == session_id:
-                        row[5] = json.dumps(feedback_liked)
-                        row[6] = json.dumps(feedback_disliked)
-                        found_and_updated = True
-                    rows.append(row)
-
-        if not found_and_updated:
-            rows.append([
-                session_id,
-                json.dumps(weight),
-                json.dumps(liked_ids),
-                json.dumps(disliked_ids),
-                json.dumps(top_predictions),
-                json.dumps(feedback_liked),
-                json.dumps(feedback_disliked)
-            ])
-
-        with open(self.log_file_path, 'w', newline='') as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerows(rows)
-        print(f"Logged/updated prediction session {session_id} in {self.log_file_path}")
 
     def mean_or_zeros(self, data, key, default_shape):
         if data is None or key not in data or data[key] is None:
@@ -65,11 +21,36 @@ class Logic:
         return np.mean(data[key].astype(float), axis=0) if data[key].size > 0 else np.zeros(default_shape)
 
     def score_scalar_feature(self, candidates, liked, disliked, name: str):
-        liked_val = np.mean(liked[name].astype(float)) if liked and name in liked and len(liked[name]) > 0 else 0.0
-        disliked_val = np.mean(disliked[name].astype(float)) if disliked and name in disliked and len(disliked[name]) > 0 else 0.0
-        return (np.abs(candidates[name].astype(float) - liked_val) - np.abs(candidates[name].astype(float) - disliked_val)).reshape(-1, 1)
+        candidates_col = candidates[name].astype(float)
 
-    async def predict(self, artwork_id: List[int], target: List[int], session_id: str = "", embedding_weight: float = 0.4, color_weight: float = 0.3, abstract_weight: float = 0.1, noisy_weight: float = 0.1, paint_weight: float = 0.1):
+        has_liked = liked is not None and name in liked and len(liked[name]) > 0
+        has_disliked = disliked is not None and name in disliked and len(disliked[name]) > 0
+
+        if has_liked:
+            liked_val = np.mean(liked[name].astype(float))
+        if has_disliked:
+            disliked_val = np.mean(disliked[name].astype(float))
+
+        if has_liked and has_disliked:
+            score = np.abs(candidates_col - disliked_val) - np.abs(candidates_col - liked_val)
+        elif has_liked:
+            score = -np.abs(candidates_col - liked_val)  # closer to liked is better
+        elif has_disliked:
+            score = np.abs(candidates_col - disliked_val)  # farther from disliked is better
+        else:
+            score = np.zeros_like(candidates_col)  # no signal
+
+		# Normalize to [-1, 1]
+        score_min = score.min()
+        score_max = score.max()
+        if score_max != score_min:
+            normalized_score = 2 * (score - score_min) / (score_max - score_min) - 1
+        else:
+            normalized_score = np.zeros_like(score)
+
+        return normalized_score.reshape(-1, 1)
+
+    async def predict(self, artwork_id: List[int], target: List[int], embedding_weight: float = 0.4, color_weight: float = 0.3, abstract_weight: float = 0.1, noisy_weight: float = 0.1, paint_weight: float = 0.1):
         liked_ids = [id for id, label in zip(artwork_id, target) if label == 1]
         disliked_ids = [id for id, label in zip(artwork_id, target) if label == 0]
         print(f"{len(liked_ids)=}, {len(disliked_ids)=}")
@@ -97,50 +78,34 @@ class Logic:
         overall_score = (embedding_weight * emb_score + color_weight * col_score + abstract_weight * abstract_score + paint_weight * paint_score + noisy_weight * noisy_score)
         sorted_indexes = np.argsort(overall_score)[::-1]
 
-        score_dict = {
-            'overall': overall_score,
-            'embeddings': emb_score,
-            'colors': col_score,
-            'abstract': abstract_score,
-            'paint': paint_score,
-            'noisy': noisy_score
-        }
+        top_30_indexes = sorted_indexes[:30]
+        top_30_embeddings = candidates['embeddings'][top_30_indexes]
 
-        predicted_image_details = []
-        for idx in sorted_indexes[:10]:
-            image_id = candidates['ids'][idx]
-            noisy_val, abstract_val, paint_val = candidates['classifiers'][idx]
-            if session_id:
-                predicted_image_details.append({
-                    "id": int(image_id),
-                    "overall": round(float(score_dict['overall'][idx]), 4),
-                    "embeddings": round(float(score_dict['embeddings'][idx]), 4),
-                    "colors": round(float(score_dict['colors'][idx]), 4),
-                    "noisy": round(float(noisy_val), 4),
-                    "abstract": round(float(abstract_val), 4),
-                    "paint": round(float(paint_val), 4)
-                })
+        n_clusters = min(5, len(top_30_embeddings))
+        clustering = SpectralClustering(n_clusters=n_clusters, affinity='nearest_neighbors', assign_labels='kmeans', random_state=42)
+        labels = clustering.fit_predict(top_30_embeddings)
 
-        if session_id:
-            weight = {
-                'embeddings': embedding_weight,
-                'colors': color_weight,
-                'abstract': abstract_weight,
-                'paint': paint_weight,
-                'noisy': noisy_weight
-            }
-            self.log_prediction_and_feedback(
-                session_id=session_id,
-                weight=weight,
-                liked_ids=liked_ids,
-                disliked_ids=disliked_ids,
-                top_predictions=predicted_image_details,
-                feedback_liked=[],
-                feedback_disliked=[]
-            )
+        clusters = defaultdict(list)
+        for idx, label in zip(top_30_indexes, labels):
+            clusters[label].append(idx)
 
-        return await self.features.get_pred_likes(artwork_id=artwork_id, sorted_indexes=sorted_indexes), overall_score[sorted_indexes], score_dict
+        selected_indexes = []
+        for cluster in clusters.values():
+            top_in_cluster = heapq.nlargest(2, cluster, key=lambda idx: overall_score[idx])
+            selected_indexes.extend(top_in_cluster)
 
+        if len(selected_indexes) < 10:
+            extras = [idx for idx in sorted_indexes if idx not in selected_indexes]
+            selected_indexes += extras[:10 - len(selected_indexes)]
+
+        selected_indexes = sorted(selected_indexes, key=lambda idx: overall_score[idx], reverse=True)
+
+        # Prepare details for the predicted top 10 images
+        top_predictions = []
+        for idx in selected_indexes:
+            top_predictions.append(candidates['ids'][idx])
+
+        return top_predictions
 
 if __name__ == '__main__':
 	l = Logic()
